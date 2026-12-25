@@ -445,6 +445,8 @@
       <label title="Multiplier of the rolling average. Higher = requires stronger transient to fire"><span>Adaptive K</span><input type="range" id="opt-gate-adapt-k" min="1" max="5" step="0.05"><span class="value" id="val-gate-adapt-k"></span></label>
 
       <h4>Caustics</h4>
+      <label title="Refract: classic pool caustics on the floor. Reflect: mirror caustics cast onto a ceiling receiver. Disperse: refractive split into R/G/B wavelength channels (rainbow fringing). Key x cycles"><span>Optics mode</span><select id="opt-optics-mode"><option value="refract">Refract</option><option value="reflect">Reflect</option><option value="disperse">Disperse</option></select></label>
+      <label title="Fractional eta spread between red and blue in Disperse mode. Physical water is ~0.01; higher exaggerates the rainbow"><span>Dispersion</span><input type="range" id="opt-dispersion" min="0" max="0.15" step="0.005"><span class="value" id="val-dispersion"></span></label>
       <label title="Overall scale of caustic light intensity. Affects how bright focal points appear before the soft-cap"><span>Intensity</span><input type="range" id="opt-caustics-factor" min="0" max="2" step="0.05"><span class="value" id="val-caustics-factor"></span></label>
       <label title="Soft-cap K. Higher = more aggressive compression (asymptote = 1/K). Prevents bright plateaus at focal points"><span>Soft-cap K</span><input type="range" id="opt-compress-k" min="0" max="0.5" step="0.005"><span class="value" id="val-compress-k"></span></label>
       <label title="Width of the two-pass Gaussian blur on caustics. 0 = no blur (crispy/noisy), higher = softer"><span>PCF blur</span><input type="range" id="opt-pcf-blur" min="0" max="0.5" step="0.005"><span class="value" id="val-pcf-blur"></span></label>
@@ -527,6 +529,7 @@
           <tr class="section"><td colspan="2">Scene</td></tr>
           <tr><td>Clear surface</td><td><kbd>c</kbd></td></tr>
           <tr><td>Hide / show water</td><td><kbd>v</kbd></td></tr>
+          <tr><td>Cycle optics (refract/reflect/disperse)</td><td><kbd>x</kbd></td></tr>
           <tr><td>Distant view</td><td><kbd>d</kbd></td></tr>
           <tr><td>Even view</td><td><kbd>e</kbd></td></tr>
           <tr><td>Side view</td><td><kbd>s</kbd></td></tr>

@@ -109,6 +109,11 @@ let soundReactive = false
 let mouseReactive = false
 let showWater = true
 let renderObjects = false
+// Optics mode for the caustics splat pass: 'refract' (classic pool caustics),
+// 'reflect' (mirror caustics cast onto a ceiling receiver), 'disperse'
+// (refractive, split into R/G/B wavelength channels with per-channel eta).
+let opticsMode = 'refract'
+let dispersion = 0.04  // fractional eta spread R..B in disperse mode (exaggerated)
 let focusWater = false
 let raindrops = true
 let intensity = 0.2
@@ -293,6 +298,12 @@ renderer.setPixelRatio( window.devicePixelRatio * 1.5 );
 
 // Environment
 const floorGeometry = new THREE.PlaneBufferGeometry(100, 100, 1, 1);
+// Ceiling receiver for reflective caustics: faces down (-z) so it is visible
+// from below / in the env depth map, but backface-culled from the overhead
+// camera. Only included in the environment in 'reflect' optics mode.
+const ceilingGeometry = new THREE.PlaneBufferGeometry(100, 100, 1, 1);
+ceilingGeometry.rotateY(Math.PI);
+ceilingGeometry.translate(0, 0, 1.6);
 
 const objLoader = new THREE.OBJLoader();
 let shark;
@@ -765,6 +776,7 @@ class EnvironmentMap {
     this._material = new THREE.ShaderMaterial({
       vertexShader: mapVert,
       fragmentShader: mapFrag,
+      side: THREE.DoubleSide,
     });
   }
 
@@ -788,13 +800,15 @@ class EnvironmentMap {
 const causticFrag = `
     uniform float causticsFactor;
     uniform float compressK;
+    uniform vec3 channelMask;
+    uniform float depthSign;
     varying vec3 oldPosition;
     varying vec3 newPosition;
     varying float waterDepth;
     varying float depth;
     void main() {
       float causticsIntensity = 0.;
-      if (depth >= waterDepth) {
+      if (depthSign * (depth - waterDepth) >= 0.) {
         float oldArea = length(cross(dFdx(oldPosition), dFdy(oldPosition)));
         float newArea = length(cross(dFdx(newPosition), dFdy(newPosition)));
         float ratio;
@@ -806,7 +820,7 @@ const causticFrag = `
         causticsIntensity = causticsFactor * ratio;
         causticsIntensity = causticsIntensity / (1.0 + compressK * causticsIntensity);
       }
-      gl_FragColor = vec4(causticsIntensity, 0., 0., depth);
+      gl_FragColor = vec4(channelMask * causticsIntensity, depth);
     }
 `;
 const causticVert = `
@@ -815,6 +829,7 @@ const causticVert = `
     uniform sampler2D env;
     uniform float deltaEnvTexture;
     uniform float eta;
+    uniform float reflectMode;
     varying vec3 oldPosition;
     varying vec3 newPosition;
     varying float waterDepth;
@@ -832,8 +847,12 @@ const causticVert = `
       vec4 projectedWaterPosition = projectionMatrix * viewMatrix * vec4(waterPosition, 1.);
       vec2 currentPosition = projectedWaterPosition.xy;
       vec2 coords = 0.5 + 0.5 * currentPosition;
-      vec3 refracted = refract(light, waterNormal, eta);
-      vec4 projectedRefractionVector = projectionMatrix * viewMatrix * vec4(refracted, 1.);
+      vec3 refracted = reflectMode > 0.5
+        ? reflect(light, waterNormal)
+        : refract(light, waterNormal, eta);
+      // w=0: project as a direction, not a point, so deltaDepth carries the
+      // correct sign for reflected rays travelling back toward the light.
+      vec4 projectedRefractionVector = projectionMatrix * viewMatrix * vec4(refracted, 0.);
       vec3 refractedDirection = projectedRefractionVector.xyz;
       waterDepth = 0.5 + 0.5 * projectedWaterPosition.z / projectedWaterPosition.w;
       float currentDepth = projectedWaterPosition.z;
@@ -846,8 +865,11 @@ const causticVert = `
         // Move the coords in the direction of the refraction
         currentPosition += deltaDirection;
         currentDepth += deltaDepth;
-        // End of loop condition: The ray has hit the environment
-        if (environment.w <= currentDepth)
+        // End of loop condition: ray reached the environment surface.
+        // Refracted rays travel away from the light (depth grows);
+        // reflected rays travel back toward it (depth shrinks).
+        if (reflectMode > 0.5 ? (environment.w >= currentDepth)
+                              : (environment.w <= currentDepth))
           break;
         environment = texture2D(env, 0.5 + 0.5 * currentPosition);
       }
@@ -871,6 +893,9 @@ class Caustics {
         water: { value: null },
         deltaEnvTexture: { value: null },
         eta: { value: 0.7504 },
+        reflectMode: { value: 0.0 },
+        channelMask: { value: new THREE.Vector3(1, 1, 1) },
+        depthSign: { value: 1.0 },
         causticsFactor: { value: 0.5 },
         compressK: { value: 0.1 },
       },
@@ -901,6 +926,11 @@ class Caustics {
   }
 
   setEta(value) { this._waterMaterial.uniforms.eta.value = value; }
+  setOpticsMode(mode) {
+    const u = this._waterMaterial.uniforms;
+    u.reflectMode.value = mode === 'reflect' ? 1.0 : 0.0;
+    u.depthSign.value = mode === 'reflect' ? -1.0 : 1.0;
+  }
   setCausticsFactor(value) { this._waterMaterial.uniforms.causticsFactor.value = value; }
   setCompressK(value) { this._waterMaterial.uniforms.compressK.value = value; }
 
@@ -914,7 +944,28 @@ class Caustics {
     renderer.setRenderTarget(this.target);
     renderer.setClearColor(black, 0);
     renderer.clear();
-    renderer.render(this._waterMesh, lightCamera);
+    const u = this._waterMaterial.uniforms;
+    if (opticsMode === 'disperse') {
+      // One splat pass per wavelength channel. Blue bends most (smallest
+      // eta = 1/n), red least. Additive blending accumulates RGB; the
+      // alpha/depth channel is overwritten per pass (nearly identical).
+      const baseEta = u.eta.value;
+      const channels = [
+        [new THREE.Vector3(1, 0, 0), baseEta * (1.0 + dispersion)],
+        [new THREE.Vector3(0, 1, 0), baseEta],
+        [new THREE.Vector3(0, 0, 1), baseEta * (1.0 - dispersion)],
+      ];
+      for (const [mask, eta] of channels) {
+        u.channelMask.value.copy(mask);
+        u.eta.value = eta;
+        renderer.render(this._waterMesh, lightCamera);
+      }
+      u.eta.value = baseEta;
+      u.channelMask.value.set(1, 1, 1);
+    } else {
+      u.channelMask.value.set(1, 1, 1);
+      renderer.render(this._waterMesh, lightCamera);
+    }
     renderer.setRenderTarget(oldTarget);
   }
 
@@ -947,29 +998,29 @@ const envFrag = `
   varying vec3 lightPosition;
   const float bias = 0.001;
   const vec2 resolution = vec2(1024.);
-  float blur(sampler2D image, vec2 uv, vec2 resolution, vec2 direction) {
-    float intensity = 0.;
+  vec3 blur(sampler2D image, vec2 uv, vec2 resolution, vec2 direction) {
+    vec3 intensity = vec3(0.);
     vec2 off1 = vec2(1.3846153846) * direction;
     vec2 off2 = vec2(3.2307692308) * direction;
-    intensity += texture2D(image, uv).x * 0.2270270270;
-    intensity += texture2D(image, uv + (off1 / resolution)).x * 0.3162162162;
-    intensity += texture2D(image, uv - (off1 / resolution)).x * 0.3162162162;
-    intensity += texture2D(image, uv + (off2 / resolution)).x * 0.0702702703;
-    intensity += texture2D(image, uv - (off2 / resolution)).x * 0.0702702703;
+    intensity += texture2D(image, uv).xyz * 0.2270270270;
+    intensity += texture2D(image, uv + (off1 / resolution)).xyz * 0.3162162162;
+    intensity += texture2D(image, uv - (off1 / resolution)).xyz * 0.3162162162;
+    intensity += texture2D(image, uv + (off2 / resolution)).xyz * 0.0702702703;
+    intensity += texture2D(image, uv - (off2 / resolution)).xyz * 0.0702702703;
     return intensity;
   }
   void main() {
     float computedLightIntensity = 0.5;
     computedLightIntensity += 0.2 * lightIntensity;
+    vec3 causticsColor = vec3(0.);
     float causticsDepth = texture2D(caustics, lightPosition.xy).w;
     if (causticsDepth > lightPosition.z - bias) {
-      float causticsIntensity = 0.5 * (
+      causticsColor = 0.5 * (
         blur(caustics, lightPosition.xy, resolution, vec2(0., pcfBlur)) +
         blur(caustics, lightPosition.xy, resolution, vec2(pcfBlur, 0.))
-      );
-      computedLightIntensity += causticsIntensity * smoothstep(0., 1., lightIntensity);
+      ) * smoothstep(0., 1., lightIntensity);
     }
-    vec3 color = underwaterColor * computedLightIntensity;
+    vec3 color = underwaterColor * computedLightIntensity + causticsColor;
     color = color / (1.0 + color);
     gl_FragColor = vec4(color, 1.);
   }
@@ -1447,6 +1498,15 @@ Promise.all([
         case 'e': camera.position.set(0, 0, 2); camera.rotation.x = 0; break;
         case 's': camera.position.set(0, -1.25, 1.66); camera.rotation.x = 35 * Math.PI / 180; break;
         case 'v': showWater = !showWater; break;
+        case 'x': {
+          const modes = ['refract', 'reflect', 'disperse'];
+          opticsMode = modes[(modes.indexOf(opticsMode) + 1) % modes.length];
+          caustics.setOpticsMode(opticsMode);
+          applyRenderObjects();
+          console.log('optics mode:', opticsMode);
+          showToast('Optics: ' + opticsMode);
+          break;
+        }
         case 'h': document.getElementById('help-drawer').classList.toggle('open'); break;
         case 'i': {
           const d = document.getElementById('info-drawer');
@@ -1512,6 +1572,7 @@ function applyRenderObjects() {
   const envGeometries = renderObjects
     ? [rock1, rock2, shark, plant, floorGeometry]
     : [floorGeometry];
+  if (opticsMode === 'reflect') envGeometries.push(ceilingGeometry);
   environmentMap.setGeometries(envGeometries);
   environment.removeFrom(scene);
   environment.setGeometries(envGeometries);
@@ -1594,6 +1655,8 @@ function syncUIFromState() {
   set('opt-test-amp', 'value', modeTestAmp); fmt('val-test-amp', modeTestAmp, 4);
   renderAudioBandsTable();
   set('opt-render-objects', 'checked', renderObjects);
+  set('opt-optics-mode', 'value', opticsMode);
+  set('opt-dispersion', 'value', dispersion); fmt('val-dispersion', dispersion, 3);
 
   const dampingAmount = 1.0 - waterSimulation._updateMesh.material.uniforms.damping.value;
   set('opt-damping', 'value', dampingAmount); fmt('val-damping', dampingAmount, 4);
@@ -1758,6 +1821,8 @@ function shareSchema() {
     ['cf',    () => caustics._waterMaterial.uniforms.causticsFactor.value, v => caustics.setCausticsFactor(parseFloat(v)), 0.5],
     ['ck',    () => caustics._waterMaterial.uniforms.compressK.value,      v => caustics.setCompressK(parseFloat(v)),       0.1],
     ['pcf',   () => environment._material.uniforms.pcfBlur.value, v => environment.setPcfBlur(parseFloat(v)), 0.125],
+    ['opt',   () => opticsMode,          v => { if (['refract','reflect','disperse'].includes(v)) { opticsMode = v; caustics.setOpticsMode(v); applyRenderObjects(); } }, 'refract'],
+    ['dsp',   () => dispersion,          v => { dispersion = parseFloat(v); }, 0.04],
     ['eta',   () => water.material.uniforms.eta.value, v => { water.setEta(parseFloat(v)); caustics.setEta(parseFloat(v)); }, 0.7504],
     ['fb',    () => water.material.uniforms.fresnelBias.value, v => water.setFresnelBias(parseFloat(v)), 0.1],
     ['fs',    () => water.material.uniforms.fresnelScale.value, v => water.setFresnelScale(parseFloat(v)), 1.0],
@@ -1961,6 +2026,12 @@ function setupUI() {
   bind('opt-caustics-factor', 'val-caustics-factor', 2, v => { caustics.setCausticsFactor(v); });
   bind('opt-compress-k',      'val-compress-k',      3, v => { caustics.setCompressK(v); });
   bind('opt-pcf-blur',        'val-pcf-blur',        3, v => { environment.setPcfBlur(v); });
+  bind('opt-dispersion',      'val-dispersion',      3, v => { dispersion = v; });
+  document.getElementById('opt-optics-mode').addEventListener('change', e => {
+    opticsMode = e.target.value;
+    caustics.setOpticsMode(opticsMode);
+    applyRenderObjects();
+  });
   // Water material
   bind('opt-eta',             'val-eta',             3, v => { water.setEta(v); caustics.setEta(v); });
   bind('opt-fresnel-bias',    'val-fresnel-bias',    2, v => { water.setFresnelBias(v); });
